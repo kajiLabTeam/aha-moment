@@ -103,6 +103,8 @@ final class MultiplayerGameSession {
 
     private(set) var hostPeerID: Int?
     private(set) var latestSnapshot: AhaRoundSnapshot?
+    /// アプリ側で座標共有の開始・完了を一元管理するときに表示する失敗理由。
+    private(set) var coordinateSharingError: String?
     /// ホスト空間のまま保持する正本。参加端末へ送る瞬間にだけ座標変換する。
     private var authoritativePlacement: AhaPlacementSnapshot?
 
@@ -143,11 +145,20 @@ final class MultiplayerGameSession {
         ))
     }
 
-    /// ゲームホストが選んだ相手と、両端末の ImmersiveRPCKit 座標合わせを同時に開始する。
-    /// Kit 標準 UI は Peer ID の大小で開始者を決めるため、ゲーム側ではこのメソッドだけを
-    /// 使い、ゲームホストが操作を一元化する。
+    /// 配置担当が接続済みの1台を指定し、両端末の ImmersiveRPCKit 座標合わせを同時に開始する。
+    /// 相手選択を片側だけで完結させることで、両端末の peer ID 初期化漏れを防ぐ。
     func beginCoordinateSharing(with peerID: Int) {
-        guard isHosting, let rpcModel else { return }
+        guard isHosting, let rpcModel else {
+            coordinateSharingError = "配置担当端末から開始してください。"
+            return
+        }
+        let connectedPeerIDs = rpcModel.mcPeerIDUUIDWrapper.standby.map(\.hash)
+        guard connectedPeerIDs == [peerID] else {
+            coordinateSharingError = "座標共有は接続済みの相手1台とのみ開始できます。現在の接続数: \(connectedPeerIDs.count)"
+            return
+        }
+
+        coordinateSharingError = nil
 
         let myID = rpcModel.mcPeerIDUUIDWrapper.mine.hash
         _ = rpcModel.run(localOnly: CoordinateTransformEntity.localRequest(
@@ -177,45 +188,72 @@ final class MultiplayerGameSession {
         ))
     }
 
-    /// 両端末の指先位置を同時に採取する。呼び出すのはゲームホストだけ。
+    /// 両端末の指先位置を同時に採取する。Peer ID が大きい側だけが開始できる。
     func captureCoordinateSample() {
-        guard isHosting,
-              let rpcModel,
-              let otherPeerID = coordinateOtherPeerID
-        else { return }
+        guard let rpcModel,
+              let coordinateTransforms = gameCoordinateTransforms,
+              coordinateTransforms.session.state == .getTransformMatrixHost,
+              !coordinateTransforms.session.requestedTransform,
+              let otherPeerID = coordinateOtherPeerID else {
+            coordinateSharingError = "座標共有の開始状態または相手との接続を確認してください。"
+            return
+        }
 
         // sync により自端末と相手端末の双方で requestedTransform が立ち、
         // Immersive Space 上の右人差し指を同時に 3 秒後に採取する。
-        _ = rpcModel.run(sync: CoordinateTransformEntity.request(
+        let result = rpcModel.run(sync: CoordinateTransformEntity.request(
             .requestTransform,
             to: otherPeerID
         ))
+        if case .failure(let error) = result {
+            coordinateSharingError = error.message
+        }
     }
 
-    /// 4 回分の採取が終わったら、計算・行列保存・完了状態を両端末に反映する。
+    /// 必要点数の採取が終わったら、座標共有の開始側で計算・行列保存・完了状態を両端末に反映する。
     func finishCoordinateSharing() {
-        guard isHosting, let rpcModel, let otherPeerID = coordinateOtherPeerID else { return }
+        guard let rpcModel,
+              let coordinateTransforms = gameCoordinateTransforms,
+              coordinateTransforms.session.state == .confirm,
+              coordinateTransforms.session.isHost,
+              let otherPeerID = coordinateOtherPeerID else { return }
 
         let calculate = rpcModel.run(sync: CoordinateTransformEntity.request(
             .clacAffineMatrix,
             to: otherPeerID
         ))
-        guard case .success = calculate else { return }
+        guard case .success = calculate else {
+            if case .failure(let error) = calculate {
+                coordinateSharingError = error.message
+            }
+            return
+        }
 
-        _ = rpcModel.run(sync: CoordinateTransformEntity.request(
+        let setAffine = rpcModel.run(sync: CoordinateTransformEntity.request(
             .setAffineMatrix,
             to: otherPeerID
         ))
-        _ = rpcModel.run(sync: CoordinateTransformEntity.request(
+        guard case .success = setAffine else {
+            if case .failure(let error) = setAffine {
+                coordinateSharingError = error.message
+            }
+            return
+        }
+
+        let setPrepared = rpcModel.run(sync: CoordinateTransformEntity.request(
             .setState(.init(state: .prepared)),
             to: otherPeerID
         ))
-        sendAuthoritativePlacement(to: .all)
+        if case .failure(let error) = setPrepared {
+            coordinateSharingError = error.message
+        }
     }
 
+    /// 途中で失敗した座標共有を両端末で破棄する。保存済みの変換行列も残さない。
     func resetCoordinateSharing() {
-        guard isHosting, let rpcModel else { return }
+        guard let rpcModel else { return }
         gameManager?.clearCoordinateValidationMarker()
+        coordinateSharingError = nil
         let otherPeerID = coordinateOtherPeerID
         _ = rpcModel.run(localOnly: CoordinateTransformEntity.localRequest(.resetPeer))
         if let otherPeerID {
@@ -279,7 +317,20 @@ final class MultiplayerGameSession {
             coordinateSharingPreparationDidClose()
         }
         if newState == "prepared" {
-            coordinateSharingDidPrepare()
+            // SwiftUI の状態変更通知中に配置用 RPC を送ると、さらに別の状態変更が
+            // 同期的に入る。次の MainActor ターンへ送って状態変更の再入を避ける。
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                self?.coordinateSharingDidPrepare()
+            }
+        }
+        // 6点目を受け取ると両端末が confirm になる。座標共有の開始側だけが
+        // 計算・保存を実行するため、片側の「設定を完了する」押し忘れをなくせる。
+        if newState == "confirm" {
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                self?.finishCoordinateSharing()
+            }
         }
     }
 

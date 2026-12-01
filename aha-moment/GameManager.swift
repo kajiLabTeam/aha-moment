@@ -30,7 +30,7 @@ class GameManager {
 
     // 🌟 追加: モデルごとの拡大率（未指定のIDはdefaultScaleを使う）
     private let laboratoryObjectScales: [String: Float] = [
-        "obj1": 1.0 / 5.0,
+        "obj1": 1.0 / 3.0,
         "obj2": 1.0 / 5.0,
         "obj3": 1.0 / 3.0,
         "obj4": 1.0 / 2.8,

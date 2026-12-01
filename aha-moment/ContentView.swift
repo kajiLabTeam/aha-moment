@@ -37,14 +37,12 @@ struct ContentView: View {
 
             Text("2人で座標を合わせる")
                 .font(.title2)
-            Text("両端末で以下の Immersive RPC Kit の案内に従い、同じ相手を選択して指合わせを行ってください。変換完了後は、両端末で「設定を完了しました」を押してアプリ操作へ戻ります。")
+            Text("配置担当端末が接続済みの相手1台を選んで開始します。相手側での選択操作や完了ボタン操作は不要です。")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
-            // Immersive RPC Kit が提供する標準の座標共有 UI。
-            TransformationMatrixPreparationView(
-                rpcModel: appModel.rpcModel,
-                coordinateTransforms: appModel.coordinateTransforms
-            )
+            // 座標計算・型安全なRPCはImmersiveRPCKitを利用し、開始と完了だけを
+            // アプリ側で一元管理して、両端末の初期化漏れを防ぐ。
+            CoordinatedCoordinateSharingView()
         }
         .padding()
         .onAppear {
