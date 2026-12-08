@@ -21,6 +21,12 @@ private final class HandGestureStore {
     var wasPalmFacingPlayer = false
 }
 
+/// 実配置座標のログを、配置開始ごとに一度だけ出すための保持領域。
+private final class PlacementDebugStore {
+    var lastLoggedRequest = -1
+    var lastWaitingRequest = -1
+}
+
 struct ImmersiveView: View {
     @Environment(GameManager.self) var gameManager
     
@@ -37,25 +43,41 @@ struct ImmersiveView: View {
     @State private var latestIndexTipPosition: SIMD3<Float>?
     @State private var lostFrameCount = 0                    // ← 追加
     private let lostFrameThreshold = 5 // 約0.1秒分(90Hz想定)  // ← 追加
+    /// 正解オブジェクトにレーザーが連続して当たり始めた時刻。
+    @State private var correctTargetHitStartedAt: Date?
+    private let correctTargetHoldDuration: TimeInterval = 2.0
     
     @State private var directOcclusionBoxStore = DirectOcclusionBoxStore()
     @State private var menuEntityStore = MenuEntityStore()
     @State private var handGestureStore = HandGestureStore()
+    @State private var placementDebugStore = PlacementDebugStore()
     @State private var feedbackTargetPosition: SIMD3<Float>?
     
     var body: some View {
         RealityView { content, attachments in
+            print("🧭 [配置方式] \(gameManager.placementMode.title)")
             for def in gameManager.modelDefinitions {
                 let pair = AhaObjectPair(id: def.id)
                 await pair.loadModels(originalName: def.original, alteredName: def.altered)
 
                 content.add(pair.rootEntity)
-                // 4点キャリブレーションが終わるまでモデルは表示しない。
+                // 座標変換モードでは4点キャリブレーションまで非表示にする。
                 pair.rootEntity.isEnabled = false
                 
                 loadedPairs[def.id] = pair
                 
                 print("🌍 [ロード完了] \(def.id) ローカル位置: \(pair.rootEntity.position)")
+
+                // RealityViewの初期化中に@Stateへ保存したペアは、直後にupdateクロージャが
+                // 再評価されない場合がある。比較用の「座標変換なし」はここで確実に配置する。
+                if gameManager.placementMode == .untransformed,
+                   let position = gameManager.calibratedPosition(for: def.id) {
+                    pair.rootEntity.setPosition(position, relativeTo: nil)
+                    pair.rootEntity.scale = gameManager.scale(for: def.id)
+                    pair.rootEntity.orientation = gameManager.orientation(for: def.id)
+                    pair.rootEntity.isEnabled = true
+                    print("🧭 [実配置座標] \(def.id): \(position)（座標変換なし・読込直後に配置）")
+                }
             }
             
             if let uiEntity = attachments.entity(for: "GameUI") {
@@ -90,7 +112,7 @@ struct ImmersiveView: View {
         } attachments: {
             Attachment(id: "GameUI") {
                 ZStack {
-                    if !gameManager.isCalibrated {
+                    if !gameManager.isReadyForPlacement {
                         VStack(spacing: 16) {
                             Text("基準点 \(gameManager.nextCalibrationPointNumber) / 4")
                                 .font(.title)
@@ -104,6 +126,10 @@ struct ImmersiveView: View {
                         .glassBackgroundEffect()
                     } else {
                         VStack(spacing: 14) {
+                            Text(gameManager.placementMode == .calibrated
+                                 ? "基準点による座標変換済み"
+                                 : "座標変換なし：研究室座標をそのまま配置中")
+                                .font(.caption)
                             if gameManager.isOcclusionBoxPlacementMode {
                                 Text("40 cm のオクルージョンボックスを棚に重ねるようにドラッグしてください")
                                     .font(.body)
@@ -178,7 +204,7 @@ struct ImmersiveView: View {
             DragGesture(minimumDistance: 10)
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    guard gameManager.isCalibrated, !gameManager.isPositionLocked else { return }
+                    guard gameManager.isReadyForPlacement, !gameManager.isPositionLocked else { return }
 
                     // オクルージョンボックスは配置モード中だけ、仮想物体と同じ操作で直接動かせる。
                     if gameManager.isOcclusionBoxPlacementMode,
@@ -213,7 +239,7 @@ struct ImmersiveView: View {
                 .simultaneously(with: MagnifyGesture())
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    guard !gameManager.isCalibrated, !gameManager.isPositionLocked else { return }
+                    guard gameManager.isReadyForPlacement, !gameManager.isPositionLocked else { return }
                     if let targetRoot = findRootEntity(for: value.entity) {
                         
                         if initialOrientations[targetRoot.id] == nil {
@@ -260,7 +286,6 @@ struct ImmersiveView: View {
                     print("⚠️ worldSensingが未許可のため、位置安定化なしで動作します")
                 }
                 
-                var wasPointing = false
                 for await update in handTracking.anchorUpdates {
                     let anchor = update.anchor
                     guard anchor.isTracked, anchor.chirality == .right else {
@@ -268,6 +293,7 @@ struct ImmersiveView: View {
                             laserEntity.isEnabled = false
                             gameManager.resetCalibrationFingerTracking()
                             handGestureStore.wasPalmFacingPlayer = false
+                            correctTargetHitStartedAt = nil
                         }
                         continue
                     }
@@ -280,6 +306,7 @@ struct ImmersiveView: View {
                             }
                             latestIndexTipPosition = nil
                             gameManager.resetCalibrationFingerTracking()
+                            correctTargetHitStartedAt = nil
                         }
                         continue
                     }
@@ -314,8 +341,10 @@ struct ImmersiveView: View {
 
                     await MainActor.run {
                         latestIndexTipPosition = tipPos
-                        gameManager.updateCalibrationFingerPosition(tipPos)
-                        if gameManager.isCalibrated,
+                        if gameManager.placementMode == .calibrated {
+                            gameManager.updateCalibrationFingerPosition(tipPos)
+                        }
+                        if gameManager.isReadyForPlacement,
                            palmFacesPlayer,
                            !handGestureStore.wasPalmFacingPlayer {
                             gameManager.requestMenuPresentation()
@@ -323,9 +352,13 @@ struct ImmersiveView: View {
                         handGestureStore.wasPalmFacingPlayer = palmFacesPlayer
                     }
 
-                    // キャリブレーション中はレーザーを使わず、静止した指先だけを記録する。
-                    guard gameManager.isCalibrated else {
-                        await MainActor.run { laserEntity.isEnabled = false }
+                    // 配置確定前はレーザーを表示・判定しない。
+                    // キャリブレーション中は静止した指先だけを記録する。
+                    guard gameManager.isReadyForPlacement, gameManager.isPositionLocked else {
+                        await MainActor.run {
+                            laserEntity.isEnabled = false
+                            correctTargetHitStartedAt = nil
+                        }
                         continue
                     }
 
@@ -335,7 +368,7 @@ struct ImmersiveView: View {
                         await MainActor.run {
                             if lostFrameCount > lostFrameThreshold {
                                 laserEntity.isEnabled = false
-                                wasPointing = false
+                                correctTargetHitStartedAt = nil
                             }
                         }
                         continue
@@ -351,7 +384,7 @@ struct ImmersiveView: View {
                     var pointedObjectID: String? = nil
                     
                     await MainActor.run {
-                        let radius: Float = 0.3
+                        let radius: Float = 0.15
                         for (id, pair) in loadedPairs {
                             let objectPos = pair.rootEntity.position(relativeTo: nil)
                             let L = objectPos - tipPos
@@ -366,25 +399,37 @@ struct ImmersiveView: View {
                             }
                         }
                         
-                        let isPointingNow = (pointedObjectID != nil)
                         laserEntity.isEnabled = true
                         laserEntity.position = tipPos
                         laserEntity.look(at: tipPos + (visualDirection * 10.0), from: tipPos, relativeTo: nil)
                         
                         if let laserModel = laserEntity.findEntity(named: "LaserBeam") as? ModelEntity {
-                            let color: UIColor = isPointingNow ? .green : .red.withAlphaComponent(0.5)
-                            laserModel.model?.materials = [UnlitMaterial(color: color)]
+                            // ヒットの有無は見た目に出さず、ゲーム中の手掛かりにしない。
+                            laserModel.model?.materials = [UnlitMaterial(color: .red.withAlphaComponent(0.5))]
                         }
                         
-                        if isPointingNow && !wasPointing {
-                            if gameManager.isPositionLocked && !gameManager.hasFoundObject {
-                                if pointedObjectID == gameManager.targetId {
-                                    print("👉 正解！変化したオブジェクト(\(gameManager.targetId))を見つけました！")
-                                    presentCorrectAnswer()
-                                }
+                        let isHoldingCorrectTarget = gameManager.isPositionLocked
+                            && !gameManager.hasFoundObject
+                            && pointedObjectID == gameManager.targetId
+
+                        if isHoldingCorrectTarget {
+                            if correctTargetHitStartedAt == nil {
+                                correctTargetHitStartedAt = .now
+                                print("⏱️ [Correct Hold Start] \(gameManager.targetId): 2秒間レーザーを当て続けてください")
+                            } else if let startedAt = correctTargetHitStartedAt,
+                                      Date.now.timeIntervalSince(startedAt) >= correctTargetHoldDuration {
+                                // 正解演出後に同じフレーム列で二重判定しないよう、先にリセットする。
+                                correctTargetHitStartedAt = nil
+                                print("👉 正解！変化したオブジェクト(\(gameManager.targetId))に2秒間レーザーを当てました！")
+                                presentCorrectAnswer()
                             }
+                        } else {
+                            // 他の物体へ移した・レーザーを外した・ゲーム状態が変わった場合は連続判定を無効化。
+                            if correctTargetHitStartedAt != nil {
+                                print("⏱️ [Correct Hold Reset] 正解オブジェクトからレーザーが外れました")
+                            }
+                            correctTargetHitStartedAt = nil
                         }
-                        wasPointing = isPointingNow
                     }
                 }
             } catch {
@@ -394,11 +439,12 @@ struct ImmersiveView: View {
         .realityViewLayoutBehavior(.fixedSize)
         .volumeBaseplateVisibility(.hidden)
         .onAppear {
-            gameManager.restartCalibration()
+            gameManager.restartPlacement()
         }
         .onDisappear {
             latestIndexTipPosition = nil
             feedbackTargetPosition = nil
+            correctTargetHitStartedAt = nil
             gameManager.playAgain()
         }
     }
@@ -548,6 +594,48 @@ struct ImmersiveView: View {
             pair.rootEntity.scale = gameManager.scale(for: modelID)
             pair.rootEntity.orientation = gameManager.orientation(for: modelID)
             pair.rootEntity.isEnabled = true
+        }
+
+        logInitialObjectPlacementsIfNeeded()
+    }
+
+    /// 「ロード完了」時点のローカル座標ではなく、実際に代入したワールド座標を出力する。
+    private func logInitialObjectPlacementsIfNeeded() {
+        guard placementDebugStore.lastLoggedRequest != gameManager.placementDebugRequest,
+              loadedPairs.count == gameManager.modelDefinitions.count else { return }
+
+        guard gameManager.isReadyForPlacement else {
+            guard placementDebugStore.lastWaitingRequest != gameManager.placementDebugRequest else { return }
+            placementDebugStore.lastWaitingRequest = gameManager.placementDebugRequest
+            print("🧭 [実配置座標] 未配置: 方式は基準点で座標変換。4点の取得完了を待機中です")
+            return
+        }
+
+        placementDebugStore.lastLoggedRequest = gameManager.placementDebugRequest
+        let modeDescription = gameManager.placementMode == .calibrated
+            ? "基準点で座標変換"
+            : "座標変換なし（研究室座標をそのまま使用）"
+        print("🧭 [実配置座標] 方式: \(modeDescription)")
+
+        let deviceTransform = worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime())?.originFromAnchorTransform
+        let devicePosition = deviceTransform.map {
+            SIMD3<Float>($0.columns.3.x, $0.columns.3.y, $0.columns.3.z)
+        }
+        let deviceForward = deviceTransform.map {
+            -normalize(SIMD3<Float>($0.columns.2.x, $0.columns.2.y, $0.columns.2.z))
+        }
+
+        for definition in gameManager.modelDefinitions {
+            guard let pair = loadedPairs[definition.id] else { continue }
+            let position = pair.rootEntity.position(relativeTo: nil)
+            if let devicePosition, let deviceForward {
+                let offset = position - devicePosition
+                let distanceFromDevice = length(offset)
+                let forwardDistance = dot(offset, deviceForward)
+                print("🧭 [実配置座標] \(definition.id): \(position), 距離 \(distanceFromDevice)m, 前方成分 \(forwardDistance)m")
+            } else {
+                print("🧭 [実配置座標] \(definition.id): \(position)（デバイス位置は未取得）")
+            }
         }
     }
 
